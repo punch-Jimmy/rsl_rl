@@ -8,5 +8,6 @@
 from .distillation import Distillation
 from .ppo import PPO
 from .ppo_amp import PPOAMP
+from .ppo_amp_pd import PPOAMP_PD
 
-__all__ = ["PPO", "PPOAMP", "Distillation"]
+__all__ = ["PPO", "PPOAMP", "PPOAMP_PD", "Distillation"]

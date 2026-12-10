@@ -204,3 +204,258 @@ def test_amp_gradient_penalty_uses_normalized_expert(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(disc, "compute_grad_penalty", check_input)
     alg.auxiliary_loss().backward()
+
+
+def build_pd(num_actions: int = 20, mask_indices: dict | None = None) -> tuple:
+    """Build a small four-route CPU fixture."""
+    from rsl_rl.algorithms import PPOAMP_PD
+
+    obs = TensorDict(
+        {
+            "policy": torch.randn(4, 8),
+            "disc": torch.randn(4, 10, 54),
+            "demo": torch.randn(4, 10, 54),
+            "arm_pd_mask": torch.zeros(4, 10, 2),
+        },
+        [4],
+    )
+    obs["arm_pd_mask"][1, -1, 0] = 1
+    obs["arm_pd_mask"][2, 0, 1] = 1
+    obs["arm_pd_mask"][3, 1, 0] = 1
+    obs["arm_pd_mask"][3, -1, 1] = 1
+    groups = {
+        "actor": ["policy"],
+        "critic": ["policy"],
+        "discriminator": ["disc"],
+        "discriminator_demonstration": ["demo"],
+    }
+    alg = PPOAMP_PD(
+        _make_actor(obs, groups, num_actions),
+        _make_critic(obs, groups),
+        RolloutStorage("rl", 4, 2, obs, [num_actions]),
+        amp_cfg=dict(
+            action_mask_indices=mask_indices
+            if mask_indices is not None
+            else dict(left=(1, 5, 9, 13), right=(3, 7, 11, 15)),
+            disc_obs_buffer_size=4,
+            loss_type="LSGAN",
+            disc_obs_dim=54,
+            discriminator_routes={
+                name: dict(
+                    input_indices=tuple(i for i in range(54) if i not in removed), hidden_dims=[8], activation="relu"
+                )
+                for name, removed in {
+                    "none": (),
+                    "left": (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42),
+                    "right": (16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45),
+                    "both": (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42, 16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45),
+                }.items()
+            },
+            disc_obs_steps=10,
+            obs_groups=groups,
+            grad_penalty_scale=10.0,
+            step_dt=0.02,
+            amp_discriminator=dict(hidden_dims=[8], task_style_lerp=0.5),
+        ),
+        num_learning_epochs=1,
+        num_mini_batches=1,
+    )
+    return alg, obs
+
+
+def test_pd_routes_mask_and_update() -> None:
+    """Verify route projection, old probability consistency, learning and checkpoint resume."""
+    alg, obs = build_pd()
+    bank = alg.amp_discriminator
+    routes = bank.route_ids(bank.window_masks(obs["arm_pd_mask"]))
+    assert routes.tolist() == [0, 1, 2, 3]
+    for route, dim in enumerate([54, 43, 43, 32]):
+        assert bank.select_features(obs["disc"][route : route + 1], route).shape == (1, 10, dim)
+    keep = alg._action_keep(obs["arm_pd_mask"][:, -1])
+    assert keep.sum(-1).tolist() == [20, 16, 20, 16]
+    assert keep[1, [1, 5, 9, 13]].sum() == 0
+    before = copy.deepcopy(bank.state_dict())
+    with torch.no_grad():
+        for _ in range(2):
+            action = alg.act(obs)
+            saved = action.clone()
+            action.fill_(999)
+            alg.process_env_step(obs, torch.ones(4), torch.zeros(4), {})
+            torch.testing.assert_close(alg.storage.actions[alg.storage.step - 1], saved)
+        alg.compute_returns(obs)
+    batch = next(alg.storage.mini_batch_generator(1, 1))
+    alg.actor(batch.observations, stochastic_output=True)
+    log_prob, _, kl = alg.policy_terms(batch, 8)
+    torch.testing.assert_close(log_prob, batch.old_actions_log_prob.flatten())
+    torch.testing.assert_close(kl, torch.zeros_like(kl))
+    losses = alg.update()
+    assert all(torch.isfinite(torch.tensor(v)) for v in losses.values())
+    for name in bank.names:
+        assert any(
+            not torch.equal(value, before[key])
+            for key, value in bank.state_dict().items()
+            if key.startswith("discriminators." + name + ".disc_trunk")
+        )
+    restored, _ = build_pd()
+    state = copy.deepcopy(alg.save())
+    assert restored.load(state, None, True)
+    for key, value in bank.state_dict().items():
+        torch.testing.assert_close(restored.amp_discriminator.state_dict()[key], value)
+
+
+def test_pd_terminal_and_paired_buffer() -> None:
+    """Verify terminal labels and circular sample-label alignment."""
+    alg, obs = build_pd()
+    terminal = obs.clone()
+    terminal["arm_pd_mask"][0, -1] = 1
+    terminal["disc"][0] = 42
+    with torch.no_grad():
+        alg.act(obs)
+        alg.process_env_step(obs, torch.ones(4), torch.tensor([1, 0, 0, 0]), {"final_obs": terminal})
+    assert alg.storage.observations["arm_pd_mask"][0, 0, -1].all()
+    assert not obs["arm_pd_mask"][0].any()
+    torch.testing.assert_close(alg.policy_obs_buffer.data[0, 0], terminal["disc"][0])
+    from rsl_rl.storage import LabeledCircularBuffer
+
+    buffer = LabeledCircularBuffer(2, 4, "cpu")
+    for step in range(5):
+        data = torch.arange(4).unsqueeze(1) + step * 4
+        buffer.append(data, data * 10)
+    data, labels = buffer.sample(8)
+    torch.testing.assert_close(labels, data * 10)
+    assert data.min() == 12 and data.max() == 19
+
+
+def test_pd_masked_gradients_and_symmetry() -> None:
+    """Check zero masked output gradients and mirrored label propagation through an update."""
+    from rsl_rl.extensions import Symmetry
+
+    alg, obs = build_pd()
+    with torch.no_grad():
+        for _ in range(2):
+            alg.act(obs)
+            alg.process_env_step(obs, torch.ones(4), torch.zeros(4), {})
+        alg.compute_returns(obs)
+    batch = next(alg.storage.mini_batch_generator(1, 1))
+    alg.actor(batch.observations, stochastic_output=True)
+    mean, _ = alg.actor.output_distribution_params
+    mean.retain_grad()
+    log_prob, entropy, _ = alg.policy_terms(batch, 8)
+    (log_prob.sum() + entropy.sum()).backward()
+    keep = alg._action_keep(batch.observations["arm_pd_mask"][:, -1])
+    assert torch.count_nonzero(mean.grad[keep == 0]) == 0
+    assert torch.count_nonzero(mean.grad[keep == 1]) > 0
+
+    def mirror(env: object, obs: TensorDict | None, actions: torch.Tensor | None) -> tuple:
+        if obs is not None:
+            reflected = obs.clone()
+            reflected["arm_pd_mask"] = reflected["arm_pd_mask"].flip(-1)
+            obs = torch.cat([obs, reflected], dim=0)
+        if actions is not None:
+            reflected_actions = actions.clone()
+            left, right = [1, 5, 9, 13], [3, 7, 11, 15]
+            reflected_actions[:, left] = actions[:, right]
+            reflected_actions[:, right] = actions[:, left]
+            actions = torch.cat([actions, reflected_actions])
+        return obs, actions
+
+    alg.symmetry = Symmetry(None, mirror, use_data_augmentation=True, use_mirror_loss=True, mirror_loss_coeff=1.0)
+    before = [copy.deepcopy(d.disc_obs_normalizer.state_dict()) for d in alg.amp_discriminator.discriminators.values()]
+    metrics = alg.update()
+    assert all(torch.isfinite(torch.tensor(v)) for v in metrics.values())
+    for old, disc in zip(before, alg.amp_discriminator.discriminators.values()):
+        for key, value in old.items():
+            torch.testing.assert_close(value, disc.disc_obs_normalizer.state_dict()[key])
+
+
+def test_pd_legacy_checkpoint_and_no_mask_equivalence() -> None:
+    """Load a full-body discriminator and compare all-kept Gaussian terms with standard PPO."""
+    from rsl_rl.algorithms import PPO
+
+    alg, obs = build_pd()
+    obs["arm_pd_mask"].zero_()
+    with torch.no_grad():
+        for _ in range(2):
+            alg.act(obs)
+            alg.process_env_step(obs, torch.ones(4), torch.zeros(4), {})
+    batch = next(alg.storage.mini_batch_generator(1, 1))
+    alg.actor(batch.observations, stochastic_output=True)
+    log_prob, entropy, kl = alg.policy_terms(batch, 8)
+    torch.testing.assert_close(log_prob, alg.actor.get_output_log_prob(batch.actions))
+    torch.testing.assert_close(entropy, alg.actor.output_entropy)
+    torch.testing.assert_close(
+        kl, alg.actor.get_kl_divergence(batch.old_distribution_params, alg.actor.output_distribution_params)
+    )
+    state = PPO.save(alg)
+    state["amp_discriminator_state_dict"] = copy.deepcopy(alg.amp_discriminator.discriminators["none"].state_dict())
+    restored, _ = build_pd()
+    assert not restored.load(state, None, True)
+    for key, value in state["amp_discriminator_state_dict"].items():
+        torch.testing.assert_close(value, restored.amp_discriminator.discriminators["none"].state_dict()[key])
+    with pytest.raises(ValueError, match="optimizer"):
+        restored.load(state, {"optimizer": True}, True)
+
+
+def test_pd_factory() -> None:
+    """Select the isolated algorithm through the existing runner factory."""
+    from types import SimpleNamespace
+
+    from rsl_rl.algorithms import PPOAMP_PD
+
+    alg, obs = build_pd()
+    cfg = dict(
+        algorithm=dict(class_name="rsl_rl.algorithms.ppo_amp_pd:PPOAMP_PD", amp_cfg=alg.amp_cfg),
+        actor=dict(
+            class_name="MLPModel",
+            hidden_dims=[8],
+            activation="elu",
+            distribution_cfg=dict(class_name="GaussianDistribution", init_std=1.0),
+        ),
+        critic=dict(class_name="MLPModel", hidden_dims=[8], activation="elu"),
+        obs_groups=alg.amp_cfg["obs_groups"],
+        multi_gpu=None,
+        num_steps_per_env=2,
+    )
+    before = copy.deepcopy(cfg)
+    env = SimpleNamespace(num_envs=4, num_actions=20, unwrapped=SimpleNamespace(step_dt=0.02))
+    restored = PPOAMP_PD.construct_algorithm(obs, env, cfg, "cpu")
+    assert isinstance(restored, PPOAMP_PD)
+    assert cfg == before
+
+
+def test_pd_task_configures_independent_networks() -> None:
+    """Honor arbitrary task feature selections and independent route architectures."""
+    from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
+
+    routes = {
+        name: dict(input_indices=(0, 2, 5), hidden_dims=(7, 4), activation="elu")
+        for name in ("none", "left", "right", "both")
+    }
+    routes["both"] = dict(input_indices=(1, 3), hidden_dims=(9,), activation="relu")
+    bank = AMPDiscriminatorBank(3, LossType.LSGAN, 6, routes, 1.0, 0.5, "cpu", {})
+    motion = torch.randn(4, 3, 6)
+    torch.testing.assert_close(bank.select_features(motion, 3), motion[..., [1, 3]])
+    assert bank.discriminators["both"].disc_trunk[0].in_features == 6
+    assert bank.discriminators["both"].disc_trunk[0].out_features == 9
+    assert bank.discriminators["none"].disc_linear.in_features == 4
+    rewards, _ = bank.style_reward(motion, torch.arange(4), 0.02)
+    assert torch.isfinite(rewards).all()
+    routes["left"]["input_indices"] = (6,)
+    with pytest.raises(ValueError, match="input_indices"):
+        AMPDiscriminatorBank(3, LossType.LSGAN, 6, routes, 1.0, 0.5, "cpu", {})
+
+
+def test_pd_configurable_action_columns() -> None:
+    """Support different robot action widths and reject ambiguous mask mappings."""
+    alg, obs = build_pd(7, dict(left=(0, 4), right=(2,)))
+    keep = alg._action_keep(torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]]))
+    torch.testing.assert_close(keep.sum(-1), torch.tensor([7.0, 5.0, 6.0, 4.0]))
+    with torch.no_grad():
+        for _ in range(2):
+            alg.act(obs)
+            alg.process_env_step(obs, torch.ones(4), torch.zeros(4), {})
+        alg.compute_returns(obs)
+    assert all(torch.isfinite(torch.tensor(v)) for v in alg.update().values())
+    for groups in (dict(left=(0,), right=(0,)), dict(left=(7,), right=(1,)), {}):
+        with pytest.raises(ValueError, match="mask"):
+            build_pd(7, groups)
