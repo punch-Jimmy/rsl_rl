@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - extras
   pull_request:
   workflow_dispatch:
 
@@ -45,20 +44,11 @@ jobs:
           ref: main
           path: main
 
-      - name: Checkout extras
-        if: github.event_name != 'pull_request'
-        uses: actions/checkout@v4
-        with:
-          ref: extras
-          path: extras
-
-      - name: Build main and extras docs
+      - name: Build main docs
         if: github.event_name != 'pull_request'
         run: |
           pip install -r main/docs/requirements.txt
           sphinx-build -b html main/docs _site
-          pip install -r extras/docs/requirements.txt
-          sphinx-build -b html extras/docs _site/extras
 
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request'
