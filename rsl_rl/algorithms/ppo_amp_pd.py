@@ -68,6 +68,7 @@ class PPOAMPPD(PPO):
 
         self.loss_type = LossType[amp_cfg["loss_type"]]
         self._reward_statistics = []
+        self._route_reward_totals = torch.zeros(len(AMPDiscriminatorBank.names), 3, device=self.device)
         disc_cfg = amp_cfg.get("amp_discriminator", {})
         self.amp_discriminator = AMPDiscriminatorBank(
             disc_obs_steps=amp_cfg["disc_obs_steps"],
@@ -160,6 +161,10 @@ class PPOAMPPD(PPO):
         self._reward_statistics.append(
             torch.stack((rewards.mean(), style_rewards.mean(), self.rewards_lerp.mean())).detach()
         )
+        one_hot = nn.functional.one_hot(route_ids, len(AMPDiscriminatorBank.names)).to(style_rewards.dtype)
+        self._route_reward_totals += torch.stack(
+            (one_hot.sum(0), one_hot.T @ style_rewards.detach(), one_hot.T @ self.disc_score.detach()), dim=-1
+        )
         super().process_env_step(obs, self.rewards_lerp, dones, extras)
 
     def _action_keep(self, step_mask: torch.Tensor) -> torch.Tensor:
@@ -200,17 +205,42 @@ class PPOAMPPD(PPO):
             self.storage.num_transitions_per_env, self.num_mini_batches, self.num_learning_epochs
         )
         self._disc_batch_iter = zip(policy_generator, expert_generator, strict=True)
-        self._disc_totals = torch.zeros(2, device=self.device)
-        self._disc_updates = 0
+        self._disc_totals = torch.zeros(len(AMPDiscriminatorBank.names), 5, device=self.device)
         metrics = self._update_policy()
-        metrics["amp/adversarial_loss"] = (self._disc_totals[0] / max(self._disc_updates, 1)).item()
-        metrics["amp/expert_grad_penalty"] = (self._disc_totals[1] / max(self._disc_updates, 1)).item()
+        metrics.update(self._discriminator_metrics())
         if self._reward_statistics:
             for key, value in zip(
                 ("task_reward", "style_reward", "mixed_reward"), torch.stack(self._reward_statistics).mean(0).tolist()
             ):
                 metrics["amp/" + key] = value
             self._reward_statistics.clear()
+        return metrics
+
+    def _discriminator_metrics(self) -> dict[str, float]:
+        """Summarize sample-weighted discriminator and collection statistics overall and per route."""
+        metrics: dict[str, float] = {}
+        disc = self._disc_totals
+        overall = disc.sum(0)
+        samples = overall[0].clamp(min=1.0)
+        metrics["amp/adversarial_loss"] = (overall[1] / samples).item()
+        metrics["amp/expert_grad_penalty"] = (overall[2] / samples).item()
+        metrics["amp/policy_score"] = (overall[3] / samples).item()
+        metrics["amp/expert_score"] = (overall[4] / samples).item()
+        rollout = self._route_reward_totals
+        rollout_samples = rollout[:, 0].sum().clamp(min=1.0)
+        for route, name in enumerate(AMPDiscriminatorBank.names):
+            count = disc[route, 0]
+            if count > 0:
+                metrics[f"amp_{name}/adversarial_loss"] = (disc[route, 1] / count).item()
+                metrics[f"amp_{name}/expert_grad_penalty"] = (disc[route, 2] / count).item()
+                metrics[f"amp_{name}/policy_score"] = (disc[route, 3] / count).item()
+                metrics[f"amp_{name}/expert_score"] = (disc[route, 4] / count).item()
+            steps = rollout[route, 0]
+            metrics[f"amp_{name}/fraction"] = (steps / rollout_samples).item()
+            if steps > 0:
+                metrics[f"amp_{name}/style_reward"] = (rollout[route, 1] / steps).item()
+                metrics[f"amp_{name}/rollout_score"] = (rollout[route, 2] / steps).item()
+        self._route_reward_totals.zero_()
         return metrics
 
     def auxiliary_loss(self) -> torch.Tensor:
@@ -221,8 +251,7 @@ class PPOAMPPD(PPO):
         loss, metrics = self.amp_discriminator.discriminator_loss(
             policy_obs, expert_obs, route_ids, self.amp_cfg["grad_penalty_scale"]
         )
-        self._disc_totals += torch.stack((metrics["loss"], metrics["penalty"]))
-        self._disc_updates += 1
+        self._disc_totals += torch.stack([metrics[name] for name in AMPDiscriminatorBank.names])
         return loss
 
     def train_mode(self) -> None:

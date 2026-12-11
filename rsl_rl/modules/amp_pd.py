@@ -130,9 +130,12 @@ class AMPDiscriminatorBank(nn.Module):
         route_ids: torch.Tensor,
         grad_penalty_scale: float,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Sum route losses and report sample-weighted classification and penalty metrics."""
+        """Sum route losses and report per-route sample-weighted sums for logging.
+
+        ``metrics[name]`` stacks (samples, loss sum, penalty sum, policy score sum, expert score sum).
+        """
         total = policy_motion.new_zeros(())
-        metrics = {"loss": total.detach(), "penalty": total.detach()}
+        metrics = {name: policy_motion.new_zeros(5) for name in self.names}
         for route, name in enumerate(self.names):
             indices = (route_ids == route).nonzero(as_tuple=False).flatten()
             if indices.numel() == 0:
@@ -156,6 +159,12 @@ class AMPDiscriminatorBank(nn.Module):
                 classification = policy_score.mean() - expert_score.mean()
             penalty = discriminator.compute_grad_penalty(expert, grad_penalty_scale)
             total = total + classification + penalty
-            metrics["loss"] = metrics["loss"] + classification.detach() * indices.numel() / policy_motion.shape[0]
-            metrics["penalty"] = metrics["penalty"] + penalty.detach() * indices.numel() / policy_motion.shape[0]
+            count = float(indices.numel())
+            metrics[name] = torch.stack((
+                classification.new_tensor(count),
+                classification.detach() * count,
+                penalty.detach() * count,
+                policy_score.detach().sum(),
+                expert_score.detach().sum(),
+            ))
         return total, metrics

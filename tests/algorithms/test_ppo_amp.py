@@ -290,6 +290,14 @@ def test_pd_routes_mask_and_update() -> None:
     torch.testing.assert_close(kl, torch.zeros_like(kl))
     losses = alg.update()
     assert all(torch.isfinite(torch.tensor(v)) for v in losses.values())
+    for key in ("adversarial_loss", "expert_grad_penalty", "policy_score", "expert_score"):
+        assert "amp/" + key in losses
+    for name in bank.names:
+        for key in ("adversarial_loss", "policy_score", "expert_score", "fraction", "style_reward", "rollout_score"):
+            assert f"amp_{name}/{key}" in losses
+    torch.testing.assert_close(
+        torch.tensor(sum(losses[f"amp_{name}/fraction"] for name in bank.names)), torch.tensor(1.0)
+    )
     for name in bank.names:
         assert any(
             not torch.equal(value, before[key])
