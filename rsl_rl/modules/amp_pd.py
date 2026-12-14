@@ -12,9 +12,13 @@ from rsl_rl.modules.amp import AMPDiscriminator, LossType
 
 
 class AMPDiscriminatorBank(nn.Module):
-    """Four independent AMP discriminators selected by arm takeover history."""
+    """AMP discriminators selected by arm takeover history.
 
-    names = ("none", "left", "right", "both")
+    Supports the four control-authority routes, or a single full-body ``none`` route
+    used as the fixed-fullbody takeover baseline.
+    """
+
+    ROUTE_NAMES = ("none", "left", "right", "both")
 
     def __init__(
         self,
@@ -29,8 +33,17 @@ class AMPDiscriminatorBank(nn.Module):
     ) -> None:
         """Initialize the isolated PD training components."""
         super().__init__()
-        if set(routes) != set(self.names):
-            raise ValueError("Configure exactly the none/left/right/both discriminator routes.")
+        route_keys = set(routes)
+        if route_keys == set(self.ROUTE_NAMES):
+            self.names = self.ROUTE_NAMES
+            self.force_fullbody = False
+        elif route_keys == {"none"}:
+            self.names = ("none",)
+            self.force_fullbody = True
+        else:
+            raise ValueError(
+                "Configure either none/left/right/both discriminator routes, or only none for the full-body baseline."
+            )
         self.full_obs_dim = full_obs_dim
         self.discriminators = nn.ModuleDict()
         for name in self.names:
@@ -83,18 +96,24 @@ class AMPDiscriminatorBank(nn.Module):
             raise ValueError("Arm takeover history must have shape (batch, steps, 2).")
         return pd_history.bool().any(dim=1)
 
-    @staticmethod
-    def route_ids(window_masks: torch.Tensor) -> torch.Tensor:
-        """Map left and right takeover flags to the four discriminator routes."""
+    def route_ids(self, window_masks: torch.Tensor) -> torch.Tensor:
+        """Map left and right takeover flags to discriminator routes.
+
+        The fixed-fullbody baseline always returns the ``none`` route so every sample
+        is scored by the single full-body discriminator.
+        """
         if window_masks.ndim != 2 or window_masks.shape[-1] != 2:
             raise ValueError("Window takeover masks must have shape (batch, 2).")
-        return window_masks[:, 0].long() + 2 * window_masks[:, 1].long()
+        ids = window_masks[:, 0].long() + 2 * window_masks[:, 1].long()
+        if self.force_fullbody:
+            return torch.zeros_like(ids)
+        return ids
 
     def select_features(self, motion: torch.Tensor, route: int) -> torch.Tensor:
         """Project each frame using the task-configured columns for this route."""
         if motion.ndim != 3 or motion.shape[1:] != (self.disc_obs_steps, self.full_obs_dim):
             raise ValueError("Motion shape does not match the configured history and full feature width.")
-        if route not in range(4):
+        if route not in range(len(self.names)):
             raise ValueError("Invalid discriminator route.")
         return motion.index_select(-1, getattr(self, "columns_" + self.names[route]))
 

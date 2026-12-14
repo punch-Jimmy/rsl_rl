@@ -68,7 +68,6 @@ class PPOAMPPD(PPO):
 
         self.loss_type = LossType[amp_cfg["loss_type"]]
         self._reward_statistics = []
-        self._route_reward_totals = torch.zeros(len(AMPDiscriminatorBank.names), 3, device=self.device)
         disc_cfg = amp_cfg.get("amp_discriminator", {})
         self.amp_discriminator = AMPDiscriminatorBank(
             disc_obs_steps=amp_cfg["disc_obs_steps"],
@@ -80,6 +79,7 @@ class PPOAMPPD(PPO):
             device=self.device,
             obs_groups=amp_cfg["obs_groups"],
         ).to(self.device)
+        self._route_reward_totals = torch.zeros(len(self.amp_discriminator.names), 3, device=self.device)
         for component, decay in (("disc_trunk", 1e-3), ("disc_linear", 1e-1)):
             self.optimizer.add_param_group({
                 "params": list(
@@ -161,7 +161,7 @@ class PPOAMPPD(PPO):
         self._reward_statistics.append(
             torch.stack((rewards.mean(), style_rewards.mean(), self.rewards_lerp.mean())).detach()
         )
-        one_hot = nn.functional.one_hot(route_ids, len(AMPDiscriminatorBank.names)).to(style_rewards.dtype)
+        one_hot = nn.functional.one_hot(route_ids, len(self.amp_discriminator.names)).to(style_rewards.dtype)
         self._route_reward_totals += torch.stack(
             (one_hot.sum(0), one_hot.T @ style_rewards.detach(), one_hot.T @ self.disc_score.detach()), dim=-1
         )
@@ -205,7 +205,7 @@ class PPOAMPPD(PPO):
             self.storage.num_transitions_per_env, self.num_mini_batches, self.num_learning_epochs
         )
         self._disc_batch_iter = zip(policy_generator, expert_generator, strict=True)
-        self._disc_totals = torch.zeros(len(AMPDiscriminatorBank.names), 5, device=self.device)
+        self._disc_totals = torch.zeros(len(self.amp_discriminator.names), 5, device=self.device)
         metrics = self._update_policy()
         metrics.update(self._discriminator_metrics())
         if self._reward_statistics:
@@ -228,7 +228,7 @@ class PPOAMPPD(PPO):
         metrics["amp/expert_score"] = (overall[4] / samples).item()
         rollout = self._route_reward_totals
         rollout_samples = rollout[:, 0].sum().clamp(min=1.0)
-        for route, name in enumerate(AMPDiscriminatorBank.names):
+        for route, name in enumerate(self.amp_discriminator.names):
             count = disc[route, 0]
             if count > 0:
                 metrics[f"amp_{name}/adversarial_loss"] = (disc[route, 1] / count).item()
@@ -251,7 +251,7 @@ class PPOAMPPD(PPO):
         loss, metrics = self.amp_discriminator.discriminator_loss(
             policy_obs, expert_obs, route_ids, self.amp_cfg["grad_penalty_scale"]
         )
-        self._disc_totals += torch.stack([metrics[name] for name in AMPDiscriminatorBank.names])
+        self._disc_totals += torch.stack([metrics[name] for name in self.amp_discriminator.names])
         return loss
 
     def train_mode(self) -> None:

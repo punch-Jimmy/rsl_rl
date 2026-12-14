@@ -311,6 +311,31 @@ def test_pd_routes_mask_and_update() -> None:
         torch.testing.assert_close(restored.amp_discriminator.state_dict()[key], value)
 
 
+def test_pd_fullbody_forces_none_route() -> None:
+    """Fixed-fullbody baseline keeps PPO masking but always scores with the none discriminator."""
+    from rsl_rl.modules.amp import LossType
+    from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
+
+    alg, obs = build_pd()
+    routes = {"none": dict(input_indices=tuple(range(54)), hidden_dims=[8], activation="relu")}
+    bank = AMPDiscriminatorBank(
+        disc_obs_steps=10,
+        full_obs_dim=54,
+        routes=routes,
+        loss_type=LossType.LSGAN,
+        style_reward_scale=1.0,
+        task_style_lerp=0.5,
+        device="cpu",
+        obs_groups=alg.amp_cfg["obs_groups"],
+    )
+    assert bank.names == ("none",)
+    assert bank.force_fullbody
+    assert bank.route_ids(bank.window_masks(obs["arm_pd_mask"])).tolist() == [0, 0, 0, 0]
+    keep = alg._action_keep(obs["arm_pd_mask"][:, -1])
+    assert keep.sum(-1).tolist() == [20, 16, 20, 16]
+    assert bank.select_features(obs["disc"][:1], 0).shape == (1, 10, 54)
+
+
 def test_pd_terminal_and_paired_buffer() -> None:
     """Verify terminal labels and circular sample-label alignment."""
     alg, obs = build_pd()
