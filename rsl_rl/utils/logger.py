@@ -218,19 +218,20 @@ class Logger:
 
             # Log rewards and episode length
             if len(self.rewbuffer) > 0:
+                mean_return = statistics.mean(self.rewbuffer)
+                mean_length = statistics.mean(self.lenbuffer)
+                # 控制台/曲线默认看单步平均；回合累计量级随 length 膨胀，易误导。
+                mean_step_reward = mean_return / max(mean_length, 1e-6)
                 if self.cfg["algorithm"].get("rnd_cfg"):
                     self.writer.add_scalar("Rnd/mean_extrinsic_reward", statistics.mean(self.erewbuffer), it)
                     self.writer.add_scalar("Rnd/mean_intrinsic_reward", statistics.mean(self.irewbuffer), it)
                     self.writer.add_scalar("Rnd/weight", rnd_weight, it)  # type: ignore
-                self.writer.add_scalar("Train/mean_reward", statistics.mean(self.rewbuffer), it)
-                self.writer.add_scalar("Train/mean_episode_length", statistics.mean(self.lenbuffer), it)
+                self.writer.add_scalar("Train/mean_reward", mean_step_reward, it)
+                self.writer.add_scalar("Train/mean_episode_return", mean_return, it)
+                self.writer.add_scalar("Train/mean_episode_length", mean_length, it)
                 if not isinstance(self.writer, LogWriter):
-                    self.writer.add_scalar(
-                        "Train/mean_reward/time", statistics.mean(self.rewbuffer), int(self.tot_time)
-                    )
-                    self.writer.add_scalar(
-                        "Train/mean_episode_length/time", statistics.mean(self.lenbuffer), int(self.tot_time)
-                    )
+                    self.writer.add_scalar("Train/mean_reward/time", mean_step_reward, int(self.tot_time))
+                    self.writer.add_scalar("Train/mean_episode_length/time", mean_length, int(self.tot_time))
 
             # Print to console
             log_string = f"""{"#" * width}\n"""
@@ -254,11 +255,14 @@ class Logger:
 
             # Print rewards and episode length
             if len(self.rewbuffer) > 0:
+                mean_return = statistics.mean(self.rewbuffer)
+                mean_length = statistics.mean(self.lenbuffer)
+                mean_step_reward = mean_return / max(mean_length, 1e-6)
                 if self.cfg["algorithm"].get("rnd_cfg"):
                     log_string += f"""{"Mean extrinsic reward:":>{pad}} {statistics.mean(self.erewbuffer):.2f}\n"""
                     log_string += f"""{"Mean intrinsic reward:":>{pad}} {statistics.mean(self.irewbuffer):.2f}\n"""
-                log_string += f"""{"Mean reward:":>{pad}} {statistics.mean(self.rewbuffer):.2f}\n"""
-                log_string += f"""{"Mean episode length:":>{pad}} {statistics.mean(self.lenbuffer):.2f}\n"""
+                log_string += f"""{"Mean reward (per step):":>{pad}} {mean_step_reward:.4f}\n"""
+                log_string += f"""{"Mean episode length:":>{pad}} {mean_length:.2f}\n"""
 
             # Print std
             log_string += f"""{"Mean action std:":>{pad}} {action_std.mean().item():.2f}\n"""
