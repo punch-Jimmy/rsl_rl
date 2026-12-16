@@ -141,7 +141,7 @@ class PPOAMPPD(PPO):
         route_ids = self.amp_discriminator.route_ids(window_mask)
         with torch.no_grad():
             style_rewards, self.disc_score = self.amp_discriminator.style_reward(
-                policy_obs, route_ids, dt=self.amp_cfg["step_dt"]
+                policy_obs, route_ids, dt=self.amp_cfg["step_dt"], window_masks=window_mask
             )
         stand_mask = extras.get("amp_stand_mask")
         if stand_mask is not None:
@@ -249,7 +249,11 @@ class PPOAMPPD(PPO):
         policy_masks = self.amp_discriminator.window_masks(policy_labels)
         route_ids = self.amp_discriminator.route_ids(policy_masks)
         loss, metrics = self.amp_discriminator.discriminator_loss(
-            policy_obs, expert_obs, route_ids, self.amp_cfg["grad_penalty_scale"]
+            policy_obs,
+            expert_obs,
+            route_ids,
+            self.amp_cfg["grad_penalty_scale"],
+            window_masks=policy_masks,
         )
         self._disc_totals += torch.stack([metrics[name] for name in self.amp_discriminator.names])
         return loss

@@ -336,6 +336,32 @@ def test_pd_fullbody_forces_none_route() -> None:
     assert bank.select_features(obs["disc"][:1], 0).shape == (1, 10, 54)
 
 
+def test_pd_legs_route_drops_both_arms() -> None:
+    """Legs-only baseline scores every takeover state with the 32 leg features."""
+    from rsl_rl.modules.amp import LossType
+    from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
+
+    excluded = (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42, 16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45)
+    columns = tuple(i for i in range(54) if i not in excluded)
+    alg, obs = build_pd()
+    bank = AMPDiscriminatorBank(
+        disc_obs_steps=10,
+        full_obs_dim=54,
+        routes={"none": dict(input_indices=columns, hidden_dims=[8], activation="relu")},
+        loss_type=LossType.LSGAN,
+        style_reward_scale=1.0,
+        task_style_lerp=0.5,
+        device="cpu",
+        obs_groups=alg.amp_cfg["obs_groups"],
+    )
+    assert bank.force_fullbody
+    assert bank.route_ids(bank.window_masks(obs["arm_pd_mask"])).tolist() == [0, 0, 0, 0]
+    projected = bank.select_features(obs["disc"][:1], 0)
+    assert projected.shape == (1, 10, 32)
+    assert 52 in columns and 53 in columns
+    assert not any(index in columns for index in excluded)
+
+
 def test_pd_terminal_and_paired_buffer() -> None:
     """Verify terminal labels and circular sample-label alignment."""
     alg, obs = build_pd()
@@ -476,6 +502,73 @@ def test_pd_task_configures_independent_networks() -> None:
     routes["left"]["input_indices"] = (6,)
     with pytest.raises(ValueError, match="input_indices"):
         AMPDiscriminatorBank(3, LossType.LSGAN, 6, routes, 1.0, 0.5, "cpu", {})
+
+
+def test_pd_masked_route_shields_taken_over_features() -> None:
+    """One network normalizes full features, then zeros taken-over arms and appends the mask."""
+    from rsl_rl.modules.amp import LossType
+    from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
+
+    left = (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42)
+    right = (16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45)
+    bank = AMPDiscriminatorBank(
+        disc_obs_steps=10,
+        full_obs_dim=54,
+        routes={
+            "masked": dict(
+                input_indices=tuple(range(54)),
+                mask_features={"left": left, "right": right},
+                hidden_dims=(8,),
+                activation="relu",
+            )
+        },
+        loss_type=LossType.LSGAN,
+        style_reward_scale=1.0,
+        task_style_lerp=0.5,
+        device="cpu",
+        obs_groups={},
+    )
+    motion = torch.arange(4 * 10 * 54, dtype=torch.float32).reshape(4, 10, 54) + 3
+    masks = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=torch.bool)
+    prepared = bank.prepare_masked(motion, masks)
+    assert prepared.shape == (4, 10, 56)
+    assert bank.discriminators["masked"].disc_trunk[0].in_features == 560
+    assert torch.count_nonzero(prepared[0, :, :54]) == 540
+    assert torch.count_nonzero(prepared[1, :, left]) == 0
+    assert torch.count_nonzero(prepared[1, :, right]) == 110
+    assert torch.count_nonzero(prepared[2, :, right]) == 0
+    assert torch.count_nonzero(prepared[3, :, list(left + right)]) == 0
+    torch.testing.assert_close(prepared[:, :, 54:], masks.to(prepared.dtype)[:, None, :].expand(-1, 10, -1))
+    expert = bank.prepare_masked(motion + 10, masks)
+    assert torch.count_nonzero(expert[1, :, left]) == 0
+    assert torch.count_nonzero(expert[2, :, right]) == 0
+    before = bank.motion_normalizer.mean.clone()
+    bank.motion_normalizer.update(motion.reshape(-1, 54))
+    assert not torch.equal(bank.motion_normalizer.mean, before)
+    rewards, _ = bank.style_reward(motion, torch.zeros(4, dtype=torch.long), 0.02, masks)
+    assert torch.isfinite(rewards).all()
+    loss, metrics = bank.discriminator_loss(motion, motion + 1, torch.zeros(4), 1.0, masks)
+    loss.backward()
+    assert bank.discriminators["masked"].disc_trunk[0].weight.grad is not None
+    assert metrics["masked"][0].item() == 4
+    with pytest.raises(ValueError, match="disjoint"):
+        AMPDiscriminatorBank(
+            10,
+            LossType.LSGAN,
+            54,
+            {
+                "masked": dict(
+                    input_indices=tuple(range(54)),
+                    mask_features={"left": left, "right": left},
+                    hidden_dims=(8,),
+                    activation="relu",
+                )
+            },
+            1.0,
+            0.5,
+            "cpu",
+            {},
+        )
 
 
 def test_pd_configurable_action_columns() -> None:

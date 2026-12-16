@@ -166,8 +166,13 @@ class AMPDiscriminator(nn.Module):
         grad_penalty = scale * (grad.norm(2, dim=1) - 0).pow(2).mean()
         return grad_penalty
 
-    def predict_style_reward(self, disc_obs: torch.Tensor, dt: float) -> tuple[torch.Tensor, torch.Tensor]:
-        """由判别器分数计算风格奖励，并乘控制步长及奖励缩放。"""
+    def predict_style_reward(
+        self, disc_obs: torch.Tensor, dt: float, skip_normalization: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """由判别器分数计算风格奖励，并乘控制步长及奖励缩放。
+
+        ``skip_normalization`` 用于单网络掩码：调用方已经完成运动特征归一化和接管列屏蔽。
+        """
         if disc_obs.ndim != 3:
             raise ValueError("Discriminator observations must have shape (num_envs, num_steps, dim).")
         if self.disc_obs_dim != disc_obs.shape[2]:
@@ -177,7 +182,7 @@ class AMPDiscriminator(nn.Module):
         was_training = self.training
         with torch.no_grad():
             self.eval()
-            normed_disc_obs = self.normalize_disc_obs(disc_obs)
+            normed_disc_obs = disc_obs if skip_normalization else self.normalize_disc_obs(disc_obs)
             normed_disc_obs = normed_disc_obs.view(-1, self.disc_obs_steps * self.disc_obs_dim)
             disc_score = self.forward(normed_disc_obs)
             rew = 0
