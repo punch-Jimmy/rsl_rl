@@ -206,8 +206,25 @@ def test_amp_gradient_penalty_uses_normalized_expert(monkeypatch: pytest.MonkeyP
     alg.auxiliary_loss().backward()
 
 
+
+LEFT_ARM_FEATURES = (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42)
+RIGHT_ARM_FEATURES = (16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45)
+
+
+def masked_routes(hidden_dims: tuple = (8,)) -> dict:
+    """单网络掩码判别器的测试配置。"""
+    return {
+        "masked": dict(
+            input_indices=tuple(range(54)),
+            mask_features={"left": LEFT_ARM_FEATURES, "right": RIGHT_ARM_FEATURES},
+            hidden_dims=hidden_dims,
+            activation="relu",
+        )
+    }
+
+
 def build_pd(num_actions: int = 20, mask_indices: dict | None = None) -> tuple:
-    """Build a small four-route CPU fixture."""
+    """构建小规模单网络掩码 CPU 算法实例。"""
     from rsl_rl.algorithms import PPOAMP_PD
 
     obs = TensorDict(
@@ -240,17 +257,7 @@ def build_pd(num_actions: int = 20, mask_indices: dict | None = None) -> tuple:
             disc_obs_buffer_size=4,
             loss_type="LSGAN",
             disc_obs_dim=54,
-            discriminator_routes={
-                name: dict(
-                    input_indices=tuple(i for i in range(54) if i not in removed), hidden_dims=[8], activation="relu"
-                )
-                for name, removed in {
-                    "none": (),
-                    "left": (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42),
-                    "right": (16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45),
-                    "both": (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42, 16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45),
-                }.items()
-            },
+            discriminator_routes=masked_routes(),
             disc_obs_steps=10,
             obs_groups=groups,
             grad_penalty_scale=10.0,
@@ -263,14 +270,11 @@ def build_pd(num_actions: int = 20, mask_indices: dict | None = None) -> tuple:
     return alg, obs
 
 
-def test_pd_routes_mask_and_update() -> None:
-    """Verify route projection, old probability consistency, learning and checkpoint resume."""
+def test_pd_masked_update_and_checkpoint() -> None:
+    """验证动作掩码、旧概率一致性、训练更新和检查点恢复。"""
     alg, obs = build_pd()
     bank = alg.amp_discriminator
-    routes = bank.route_ids(bank.window_masks(obs["arm_pd_mask"]))
-    assert routes.tolist() == [0, 1, 2, 3]
-    for route, dim in enumerate([54, 43, 43, 32]):
-        assert bank.select_features(obs["disc"][route : route + 1], route).shape == (1, 10, dim)
+    assert list(bank.discriminators) == ["masked"]
     keep = alg._action_keep(obs["arm_pd_mask"][:, -1])
     assert keep.sum(-1).tolist() == [20, 16, 20, 16]
     assert keep[1, [1, 5, 9, 13]].sum() == 0
@@ -292,18 +296,12 @@ def test_pd_routes_mask_and_update() -> None:
     assert all(torch.isfinite(torch.tensor(v)) for v in losses.values())
     for key in ("adversarial_loss", "expert_grad_penalty", "policy_score", "expert_score"):
         assert "amp/" + key in losses
-    for name in bank.names:
-        for key in ("adversarial_loss", "policy_score", "expert_score", "fraction", "style_reward", "rollout_score"):
-            assert f"amp_{name}/{key}" in losses
-    torch.testing.assert_close(
-        torch.tensor(sum(losses[f"amp_{name}/fraction"] for name in bank.names)), torch.tensor(1.0)
+    assert not any(key.startswith("amp_") for key in losses)
+    assert any(
+        not torch.equal(value, before[key])
+        for key, value in bank.state_dict().items()
+        if key.startswith("discriminators.masked.disc_trunk")
     )
-    for name in bank.names:
-        assert any(
-            not torch.equal(value, before[key])
-            for key, value in bank.state_dict().items()
-            if key.startswith("discriminators." + name + ".disc_trunk")
-        )
     restored, _ = build_pd()
     state = copy.deepcopy(alg.save())
     assert restored.load(state, None, True)
@@ -311,55 +309,17 @@ def test_pd_routes_mask_and_update() -> None:
         torch.testing.assert_close(restored.amp_discriminator.state_dict()[key], value)
 
 
-def test_pd_fullbody_forces_none_route() -> None:
-    """Fixed-fullbody baseline keeps PPO masking but always scores with the none discriminator."""
-    from rsl_rl.modules.amp import LossType
+def test_pd_rejects_experiment_routes() -> None:
+    """正式版不再接受四路或固定全身判别器配置。"""
     from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
 
-    alg, obs = build_pd()
-    routes = {"none": dict(input_indices=tuple(range(54)), hidden_dims=[8], activation="relu")}
-    bank = AMPDiscriminatorBank(
-        disc_obs_steps=10,
-        full_obs_dim=54,
-        routes=routes,
-        loss_type=LossType.LSGAN,
-        style_reward_scale=1.0,
-        task_style_lerp=0.5,
-        device="cpu",
-        obs_groups=alg.amp_cfg["obs_groups"],
-    )
-    assert bank.names == ("none",)
-    assert bank.force_fullbody
-    assert bank.route_ids(bank.window_masks(obs["arm_pd_mask"])).tolist() == [0, 0, 0, 0]
-    keep = alg._action_keep(obs["arm_pd_mask"][:, -1])
-    assert keep.sum(-1).tolist() == [20, 16, 20, 16]
-    assert bank.select_features(obs["disc"][:1], 0).shape == (1, 10, 54)
-
-
-def test_pd_legs_route_drops_both_arms() -> None:
-    """Legs-only baseline scores every takeover state with the 32 leg features."""
-    from rsl_rl.modules.amp import LossType
-    from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
-
-    excluded = (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42, 16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45)
-    columns = tuple(i for i in range(54) if i not in excluded)
-    alg, obs = build_pd()
-    bank = AMPDiscriminatorBank(
-        disc_obs_steps=10,
-        full_obs_dim=54,
-        routes={"none": dict(input_indices=columns, hidden_dims=[8], activation="relu")},
-        loss_type=LossType.LSGAN,
-        style_reward_scale=1.0,
-        task_style_lerp=0.5,
-        device="cpu",
-        obs_groups=alg.amp_cfg["obs_groups"],
-    )
-    assert bank.force_fullbody
-    assert bank.route_ids(bank.window_masks(obs["arm_pd_mask"])).tolist() == [0, 0, 0, 0]
-    projected = bank.select_features(obs["disc"][:1], 0)
-    assert projected.shape == (1, 10, 32)
-    assert 52 in columns and 53 in columns
-    assert not any(index in columns for index in excluded)
+    route = dict(input_indices=tuple(range(54)), hidden_dims=[8], activation="relu")
+    for routes in (
+        {"none": route},
+        {name: route for name in ("none", "left", "right", "both")},
+    ):
+        with pytest.raises(ValueError, match="masked"):
+            AMPDiscriminatorBank(10, LossType.LSGAN, 54, routes, 1.0, 0.5, "cpu", {})
 
 
 def test_pd_terminal_and_paired_buffer() -> None:
@@ -419,18 +379,15 @@ def test_pd_masked_gradients_and_symmetry() -> None:
         return obs, actions
 
     alg.symmetry = Symmetry(None, mirror, use_data_augmentation=True, use_mirror_loss=True, mirror_loss_coeff=1.0)
-    before = [copy.deepcopy(d.disc_obs_normalizer.state_dict()) for d in alg.amp_discriminator.discriminators.values()]
+    before = copy.deepcopy(alg.amp_discriminator.motion_normalizer.state_dict())
     metrics = alg.update()
     assert all(torch.isfinite(torch.tensor(v)) for v in metrics.values())
-    for old, disc in zip(before, alg.amp_discriminator.discriminators.values()):
-        for key, value in old.items():
-            torch.testing.assert_close(value, disc.disc_obs_normalizer.state_dict()[key])
+    for key, value in before.items():
+        torch.testing.assert_close(value, alg.amp_discriminator.motion_normalizer.state_dict()[key])
 
 
-def test_pd_legacy_checkpoint_and_no_mask_equivalence() -> None:
-    """Load a full-body discriminator and compare all-kept Gaussian terms with standard PPO."""
-    from rsl_rl.algorithms import PPO
-
+def test_pd_no_mask_equivalence() -> None:
+    """手臂都未被接管时，PPO 概率项与标准 PPO 一致。"""
     alg, obs = build_pd()
     obs["arm_pd_mask"].zero_()
     with torch.no_grad():
@@ -445,14 +402,6 @@ def test_pd_legacy_checkpoint_and_no_mask_equivalence() -> None:
     torch.testing.assert_close(
         kl, alg.actor.get_kl_divergence(batch.old_distribution_params, alg.actor.output_distribution_params)
     )
-    state = PPO.save(alg)
-    state["amp_discriminator_state_dict"] = copy.deepcopy(alg.amp_discriminator.discriminators["none"].state_dict())
-    restored, _ = build_pd()
-    assert not restored.load(state, None, True)
-    for key, value in state["amp_discriminator_state_dict"].items():
-        torch.testing.assert_close(value, restored.amp_discriminator.discriminators["none"].state_dict()[key])
-    with pytest.raises(ValueError, match="optimizer"):
-        restored.load(state, {"optimizer": True}, True)
 
 
 def test_pd_factory() -> None:
@@ -482,46 +431,16 @@ def test_pd_factory() -> None:
     assert cfg == before
 
 
-def test_pd_task_configures_independent_networks() -> None:
-    """Honor arbitrary task feature selections and independent route architectures."""
-    from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
-
-    routes = {
-        name: dict(input_indices=(0, 2, 5), hidden_dims=(7, 4), activation="elu")
-        for name in ("none", "left", "right", "both")
-    }
-    routes["both"] = dict(input_indices=(1, 3), hidden_dims=(9,), activation="relu")
-    bank = AMPDiscriminatorBank(3, LossType.LSGAN, 6, routes, 1.0, 0.5, "cpu", {})
-    motion = torch.randn(4, 3, 6)
-    torch.testing.assert_close(bank.select_features(motion, 3), motion[..., [1, 3]])
-    assert bank.discriminators["both"].disc_trunk[0].in_features == 6
-    assert bank.discriminators["both"].disc_trunk[0].out_features == 9
-    assert bank.discriminators["none"].disc_linear.in_features == 4
-    rewards, _ = bank.style_reward(motion, torch.arange(4), 0.02)
-    assert torch.isfinite(rewards).all()
-    routes["left"]["input_indices"] = (6,)
-    with pytest.raises(ValueError, match="input_indices"):
-        AMPDiscriminatorBank(3, LossType.LSGAN, 6, routes, 1.0, 0.5, "cpu", {})
-
-
 def test_pd_masked_route_shields_taken_over_features() -> None:
     """One network normalizes full features, then zeros taken-over arms and appends the mask."""
-    from rsl_rl.modules.amp import LossType
     from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
 
-    left = (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42)
-    right = (16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45)
+    left = LEFT_ARM_FEATURES
+    right = RIGHT_ARM_FEATURES
     bank = AMPDiscriminatorBank(
         disc_obs_steps=10,
         full_obs_dim=54,
-        routes={
-            "masked": dict(
-                input_indices=tuple(range(54)),
-                mask_features={"left": left, "right": right},
-                hidden_dims=(8,),
-                activation="relu",
-            )
-        },
+        routes=masked_routes(),
         loss_type=LossType.LSGAN,
         style_reward_scale=1.0,
         task_style_lerp=0.5,
@@ -532,7 +451,7 @@ def test_pd_masked_route_shields_taken_over_features() -> None:
     masks = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=torch.bool)
     prepared = bank.prepare_masked(motion, masks)
     assert prepared.shape == (4, 10, 56)
-    assert bank.discriminators["masked"].disc_trunk[0].in_features == 560
+    assert bank.discriminator.disc_trunk[0].in_features == 560
     assert torch.count_nonzero(prepared[0, :, :54]) == 540
     assert torch.count_nonzero(prepared[1, :, left]) == 0
     assert torch.count_nonzero(prepared[1, :, right]) == 110
@@ -543,32 +462,18 @@ def test_pd_masked_route_shields_taken_over_features() -> None:
     assert torch.count_nonzero(expert[1, :, left]) == 0
     assert torch.count_nonzero(expert[2, :, right]) == 0
     before = bank.motion_normalizer.mean.clone()
-    bank.motion_normalizer.update(motion.reshape(-1, 54))
+    bank.update_normalization(motion, motion + 10)
     assert not torch.equal(bank.motion_normalizer.mean, before)
-    rewards, _ = bank.style_reward(motion, torch.zeros(4, dtype=torch.long), 0.02, masks)
+    rewards, _ = bank.style_reward(motion, masks, 0.02)
     assert torch.isfinite(rewards).all()
-    loss, metrics = bank.discriminator_loss(motion, motion + 1, torch.zeros(4), 1.0, masks)
+    loss, metrics = bank.discriminator_loss(motion, motion + 1, masks, 1.0)
     loss.backward()
-    assert bank.discriminators["masked"].disc_trunk[0].weight.grad is not None
-    assert metrics["masked"][0].item() == 4
+    assert bank.discriminator.disc_trunk[0].weight.grad is not None
+    assert metrics[0].item() == 4
+    overlapping = masked_routes()
+    overlapping["masked"]["mask_features"] = {"left": left, "right": left}
     with pytest.raises(ValueError, match="disjoint"):
-        AMPDiscriminatorBank(
-            10,
-            LossType.LSGAN,
-            54,
-            {
-                "masked": dict(
-                    input_indices=tuple(range(54)),
-                    mask_features={"left": left, "right": left},
-                    hidden_dims=(8,),
-                    activation="relu",
-                )
-            },
-            1.0,
-            0.5,
-            "cpu",
-            {},
-        )
+        AMPDiscriminatorBank(10, LossType.LSGAN, 54, overlapping, 1.0, 0.5, "cpu", {})
 
 
 def test_pd_configurable_action_columns() -> None:

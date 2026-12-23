@@ -25,7 +25,7 @@ from rsl_rl.utils import reduce_gradients_in_buckets
 
 
 class PPOAMPPD(PPO):
-    """Pi Plus AMP variant with takeover-masked PPO and four discriminator routes."""
+    """Pi Plus AMP：PPO 跳过被接管手臂，判别器使用单网络掩码输入。"""
 
     def __init__(
         self,
@@ -79,14 +79,9 @@ class PPOAMPPD(PPO):
             device=self.device,
             obs_groups=amp_cfg["obs_groups"],
         ).to(self.device)
-        self._route_reward_totals = torch.zeros(len(self.amp_discriminator.names), 3, device=self.device)
         for component, decay in (("disc_trunk", 1e-3), ("disc_linear", 1e-1)):
             self.optimizer.add_param_group({
-                "params": list(
-                    chain.from_iterable(
-                        getattr(d, component).parameters() for d in self.amp_discriminator.discriminators.values()
-                    )
-                ),
+                "params": list(getattr(self.amp_discriminator.discriminator, component).parameters()),
                 "weight_decay": amp_cfg.get(component + "_weight_decay", decay),
                 "lr": self.learning_rate,
             })
@@ -138,10 +133,9 @@ class PPOAMPPD(PPO):
             policy_obs = torch.where(done_mask, final_policy, policy_obs)
         pd_history = self._get_pd_history(obs, dones, extras)
         window_mask = self.amp_discriminator.window_masks(pd_history)
-        route_ids = self.amp_discriminator.route_ids(window_mask)
         with torch.no_grad():
             style_rewards, self.disc_score = self.amp_discriminator.style_reward(
-                policy_obs, route_ids, dt=self.amp_cfg["step_dt"], window_masks=window_mask
+                policy_obs, window_mask, dt=self.amp_cfg["step_dt"]
             )
         stand_mask = extras.get("amp_stand_mask")
         if stand_mask is not None:
@@ -150,7 +144,7 @@ class PPOAMPPD(PPO):
         self.style_rewards = style_rewards
         lerp = self.amp_cfg["amp_discriminator"].get("task_style_lerp", 0.0)
         self.rewards_lerp = lerp * rewards + (1 - lerp) * style_rewards
-        self.amp_discriminator.update_normalization(policy_obs, expert_obs, route_ids)
+        self.amp_discriminator.update_normalization(policy_obs, expert_obs)
         self.policy_obs_buffer.append(policy_obs.detach(), pd_history.detach())
         self.expert_obs_buffer.append(expert_obs.detach())
         keep = self._action_keep(pd_history[:, -1])
@@ -160,10 +154,6 @@ class PPOAMPPD(PPO):
         self.transition.observations["arm_pd_mask"] = pd_history.detach()
         self._reward_statistics.append(
             torch.stack((rewards.mean(), style_rewards.mean(), self.rewards_lerp.mean())).detach()
-        )
-        one_hot = nn.functional.one_hot(route_ids, len(self.amp_discriminator.names)).to(style_rewards.dtype)
-        self._route_reward_totals += torch.stack(
-            (one_hot.sum(0), one_hot.T @ style_rewards.detach(), one_hot.T @ self.disc_score.detach()), dim=-1
         )
         super().process_env_step(obs, self.rewards_lerp, dones, extras)
 
@@ -205,7 +195,7 @@ class PPOAMPPD(PPO):
             self.storage.num_transitions_per_env, self.num_mini_batches, self.num_learning_epochs
         )
         self._disc_batch_iter = zip(policy_generator, expert_generator, strict=True)
-        self._disc_totals = torch.zeros(len(self.amp_discriminator.names), 5, device=self.device)
+        self._disc_totals = torch.zeros(5, device=self.device)
         metrics = self._update_policy()
         metrics.update(self._discriminator_metrics())
         if self._reward_statistics:
@@ -217,45 +207,27 @@ class PPOAMPPD(PPO):
         return metrics
 
     def _discriminator_metrics(self) -> dict[str, float]:
-        """Summarize sample-weighted discriminator and collection statistics overall and per route."""
-        metrics: dict[str, float] = {}
-        disc = self._disc_totals
-        overall = disc.sum(0)
+        """按样本数汇总掩码判别器的分类损失、梯度惩罚和分数。"""
+        overall = self._disc_totals
         samples = overall[0].clamp(min=1.0)
-        metrics["amp/adversarial_loss"] = (overall[1] / samples).item()
-        metrics["amp/expert_grad_penalty"] = (overall[2] / samples).item()
-        metrics["amp/policy_score"] = (overall[3] / samples).item()
-        metrics["amp/expert_score"] = (overall[4] / samples).item()
-        rollout = self._route_reward_totals
-        rollout_samples = rollout[:, 0].sum().clamp(min=1.0)
-        for route, name in enumerate(self.amp_discriminator.names):
-            count = disc[route, 0]
-            if count > 0:
-                metrics[f"amp_{name}/adversarial_loss"] = (disc[route, 1] / count).item()
-                metrics[f"amp_{name}/expert_grad_penalty"] = (disc[route, 2] / count).item()
-                metrics[f"amp_{name}/policy_score"] = (disc[route, 3] / count).item()
-                metrics[f"amp_{name}/expert_score"] = (disc[route, 4] / count).item()
-            steps = rollout[route, 0]
-            metrics[f"amp_{name}/fraction"] = (steps / rollout_samples).item()
-            if steps > 0:
-                metrics[f"amp_{name}/style_reward"] = (rollout[route, 1] / steps).item()
-                metrics[f"amp_{name}/rollout_score"] = (rollout[route, 2] / steps).item()
-        self._route_reward_totals.zero_()
-        return metrics
+        return {
+            "amp/adversarial_loss": (overall[1] / samples).item(),
+            "amp/expert_grad_penalty": (overall[2] / samples).item(),
+            "amp/policy_score": (overall[3] / samples).item(),
+            "amp/expert_score": (overall[4] / samples).item(),
+        }
 
     def auxiliary_loss(self) -> torch.Tensor:
-        """Sum per-route discriminator losses using paired feature projections."""
+        """用策略窗口的接管标记同时处理策略样本和专家样本，计算判别器损失。"""
         (policy_obs, policy_labels), expert_obs = next(self._disc_batch_iter)
         policy_masks = self.amp_discriminator.window_masks(policy_labels)
-        route_ids = self.amp_discriminator.route_ids(policy_masks)
         loss, metrics = self.amp_discriminator.discriminator_loss(
             policy_obs,
             expert_obs,
-            route_ids,
+            policy_masks,
             self.amp_cfg["grad_penalty_scale"],
-            window_masks=policy_masks,
         )
-        self._disc_totals += torch.stack([metrics[name] for name in self.amp_discriminator.names])
+        self._disc_totals += metrics
         return loss
 
     def train_mode(self) -> None:
@@ -275,22 +247,12 @@ class PPOAMPPD(PPO):
         return state
 
     def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
-        """Resume PD checkpoints or initialize the full-body route from legacy AMP."""
-        legacy = "amp_pd_discriminators_state_dict" not in loaded_dict
-        if legacy and load_cfg is None:
-            load_cfg = dict(actor=True, critic=True, optimizer=False, iteration=False, amp=True)
-        if legacy and load_cfg.get("optimizer", False):
-            raise ValueError(
-                "Legacy AMP optimizer cannot resume a four-discriminator optimizer; disable optimizer loading."
-            )
+        """恢复策略、价值和单网络掩码判别器。"""
         load_iteration = super().load(loaded_dict, load_cfg, strict)
         if load_cfg is None or load_cfg.get("amp", False):
-            if legacy:
-                self.amp_discriminator.discriminators["none"].load_state_dict(
-                    loaded_dict["amp_discriminator_state_dict"], strict=strict
-                )
-            else:
-                self.amp_discriminator.load_state_dict(loaded_dict["amp_pd_discriminators_state_dict"], strict=strict)
+            if "amp_pd_discriminators_state_dict" not in loaded_dict:
+                raise KeyError("Checkpoint does not contain the masked PD discriminator.")
+            self.amp_discriminator.load_state_dict(loaded_dict["amp_pd_discriminators_state_dict"], strict=strict)
         return load_iteration
 
     def broadcast_parameters(self) -> None:

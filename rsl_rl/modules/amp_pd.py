@@ -13,16 +13,11 @@ from rsl_rl.modules.normalization import EmpiricalNormalization
 
 
 class AMPDiscriminatorBank(nn.Module):
-    """AMP discriminators selected by arm takeover history.
+    """单网络掩码判别器。
 
-    Supports the four control-authority routes, a single ``none`` route that scores every
-    sample, or a single ``masked`` route. The fixed-fullbody and legs-only baselines both
-    use ``none``; which body features it sees is set by ``input_indices``. The masked route
-    keeps one network: motion features are normalized, taken-over arm columns are then set
-    to zero, and the two takeover flags are appended without normalization.
+    运动特征先归一化，再把窗口内被接管的手臂列置 0，最后附加两个不归一化的左右接管标记。
+    策略样本和专家样本使用同一个窗口接管标记。
     """
-
-    ROUTE_NAMES = ("none", "left", "right", "both")
 
     def __init__(
         self,
@@ -35,43 +30,27 @@ class AMPDiscriminatorBank(nn.Module):
         device: str,
         obs_groups: dict,
     ) -> None:
-        """Initialize the isolated PD training components."""
+        """只接受 masked 这一条判别器配置。"""
         super().__init__()
-        route_keys = set(routes)
-        if route_keys == set(self.ROUTE_NAMES):
-            self.names = self.ROUTE_NAMES
-            self.force_fullbody = False
-            self.feature_mask = False
-        elif route_keys == {"none"}:
-            self.names = ("none",)
-            self.force_fullbody = True
-            self.feature_mask = False
-        elif route_keys == {"masked"}:
-            self.names = ("masked",)
-            self.force_fullbody = True
-            self.feature_mask = True
-        else:
-            raise ValueError(
-                "Configure none/left/right/both, only none, or only masked for one network that shields taken-over features."
-            )
+        if set(routes) != {"masked"}:
+            raise ValueError("正式版只支持 masked 单网络掩码判别器。")
+        cfg = routes["masked"]
+        columns = tuple(cfg["input_indices"])
+        if (
+            not columns
+            or len(set(columns)) != len(columns)
+            or any(not isinstance(c, int) or not 0 <= c < full_obs_dim for c in columns)
+        ):
+            raise ValueError("Invalid input_indices for the masked discriminator.")
         self.full_obs_dim = full_obs_dim
-        self.discriminators = nn.ModuleDict()
-        for name in self.names:
-            cfg = routes[name]
-            columns = tuple(cfg["input_indices"])
-            if (
-                not columns
-                or len(set(columns)) != len(columns)
-                or any(not isinstance(c, int) or not 0 <= c < full_obs_dim for c in columns)
-            ):
-                raise ValueError(f"Invalid input_indices for discriminator route {name}.")
-            extra_dims = 0
-            if name == "masked":
-                self._configure_feature_mask(cfg, columns, device)
-                extra_dims = 2
-            self.register_buffer("columns_" + name, torch.tensor(columns, device=device), persistent=False)
-            self.discriminators[name] = AMPDiscriminator(
-                disc_obs_dim=len(columns) + extra_dims,
+        self.disc_obs_steps = disc_obs_steps
+        self.obs_groups = obs_groups
+        self._configure_feature_mask(cfg, columns, device)
+        self.register_buffer("columns_masked", torch.tensor(columns, device=device), persistent=False)
+        # 保留 discriminators.masked 这个检查点键名，已训练的掩码模型可以直接加载。
+        self.discriminators = nn.ModuleDict({
+            "masked": AMPDiscriminator(
+                disc_obs_dim=len(columns) + 2,
                 disc_obs_steps=disc_obs_steps,
                 obs_groups={},
                 loss_type=loss_type,
@@ -81,14 +60,18 @@ class AMPDiscriminatorBank(nn.Module):
                 task_style_lerp=task_style_lerp,
                 device=device,
             )
-        self.disc_obs_steps = disc_obs_steps
-        self.obs_groups = obs_groups
+        })
+
+    @property
+    def discriminator(self) -> AMPDiscriminator:
+        """唯一的掩码判别器网络。"""
+        return self.discriminators["masked"]
 
     def _configure_feature_mask(self, cfg: dict, columns: tuple[int, ...], device: str) -> None:
-        """Map taken-over arms onto columns of the single normalized motion vector."""
+        """把左右手臂映射到归一化运动向量中的列。"""
         groups = cfg.get("mask_features")
         if not isinstance(groups, dict) or set(groups) != {"left", "right"}:
-            raise ValueError("The masked route requires mask_features for left and right.")
+            raise ValueError("The masked discriminator requires mask_features for left and right.")
         index_of = {column: position for position, column in enumerate(columns)}
         positions = []
         for arm in ("left", "right"):
@@ -114,57 +97,39 @@ class AMPDiscriminatorBank(nn.Module):
                 raise KeyError(f"Observation group {group!r} is missing.")
             value = obs[group]
             if value.ndim != 3 or value.shape[1] != self.disc_obs_steps:
-                raise ValueError("AMP motion groups must have shape (batch, 10, features).")
+                raise ValueError("AMP motion groups must have shape (batch, steps, features).")
             values.append(value)
         return torch.cat(values, dim=-1)
 
     def get_disc_obs(self, obs: dict) -> torch.Tensor:
-        """Read full policy motion windows from configured observation groups."""
+        """读取策略运动窗口。"""
         return self._get_grouped_obs(obs, "discriminator")
 
     def get_disc_demo_obs(self, obs: dict) -> torch.Tensor:
-        """Read full expert motion windows from configured observation groups."""
+        """读取专家运动窗口。"""
         return self._get_grouped_obs(obs, "discriminator_demonstration")
 
     @staticmethod
     def window_masks(pd_history: torch.Tensor) -> torch.Tensor:
-        """Mark an arm controlled if any frame in its window was controlled."""
+        """窗口内任意一帧被接管，就把对应手臂记为接管。"""
         if pd_history.ndim != 3 or pd_history.shape[-1] != 2:
             raise ValueError("Arm takeover history must have shape (batch, steps, 2).")
         return pd_history.bool().any(dim=1)
 
-    def route_ids(self, window_masks: torch.Tensor) -> torch.Tensor:
-        """Map left and right takeover flags to discriminator routes.
-
-        A single-route baseline always returns route 0, so every sample uses that
-        discriminator. Its columns may be the full body, the legs only, or the masked input.
-        """
-        if window_masks.ndim != 2 or window_masks.shape[-1] != 2:
-            raise ValueError("Window takeover masks must have shape (batch, 2).")
-        ids = window_masks[:, 0].long() + 2 * window_masks[:, 1].long()
-        if self.force_fullbody:
-            return torch.zeros_like(ids)
-        return ids
-
-    def select_features(self, motion: torch.Tensor, route: int) -> torch.Tensor:
-        """Project each frame using the task-configured columns for this route."""
+    def select_features(self, motion: torch.Tensor) -> torch.Tensor:
+        """取出判别器使用的运动特征列。"""
         if motion.ndim != 3 or motion.shape[1:] != (self.disc_obs_steps, self.full_obs_dim):
             raise ValueError("Motion shape does not match the configured history and full feature width.")
-        if route not in range(len(self.names)):
-            raise ValueError("Invalid discriminator route.")
-        return motion.index_select(-1, getattr(self, "columns_" + self.names[route]))
+        return motion.index_select(-1, self.columns_masked)
 
     def prepare_masked(self, motion: torch.Tensor, window_masks: torch.Tensor) -> torch.Tensor:
-        """Normalize all motion columns, zero taken-over arms, then append the takeover flags.
+        """归一化运动特征，屏蔽被接管手臂，再附加左右接管标记。
 
-        The shield value is zero after per-feature normalization. The two flags stay raw 0/1
-        and are repeated on every history frame. Policy and expert must use the same mask.
+        屏蔽值是归一化之后的 0。两个标记保持原始 0/1，并在每一帧历史上重复。
         """
-        if not self.feature_mask:
-            raise RuntimeError("Feature shielding is only available for the masked route.")
         if window_masks is None or window_masks.shape != (motion.shape[0], 2):
             raise ValueError("Window masks must have shape (batch, 2).")
-        features = self.select_features(motion, 0)
+        features = self.select_features(motion)
         normed = torch.clamp(self.motion_normalizer(features.reshape(-1, self.motion_dim)), -10.0, 10.0)
         normed = normed.view_as(features)
         scale = torch.ones(motion.shape[0], self.motion_dim, device=motion.device, dtype=motion.dtype)
@@ -176,50 +141,33 @@ class AMPDiscriminatorBank(nn.Module):
         flags = window_masks.to(dtype=motion.dtype).unsqueeze(1).expand(-1, self.disc_obs_steps, -1)
         return torch.cat((normed * scale.unsqueeze(1), flags), dim=-1)
 
-    def update_normalization(self, policy: torch.Tensor, expert: torch.Tensor, routes: torch.Tensor) -> None:
-        """Update each selected normalizer once from raw policy and expert windows.
-
-        The masked route updates one normalizer from the unshielded motion columns, so
-        takeover zeros do not enter the feature statistics.
-        """
-        if self.feature_mask:
-            self.motion_normalizer.update(self.select_features(policy, 0).detach().reshape(-1, self.motion_dim))
-            self.motion_normalizer.update(self.select_features(expert, 0).detach().reshape(-1, self.motion_dim))
-            return
-        for route, name in enumerate(self.names):
-            indices = routes == route
-            if indices.any():
-                disc = self.discriminators[name]
-                disc.update_normalization(self.select_features(policy[indices], route).detach())
-                disc.update_normalization(self.select_features(expert[indices], route).detach())
+    def update_normalization(self, policy: torch.Tensor, expert: torch.Tensor) -> None:
+        """用未屏蔽的策略和专家运动特征更新统计量，避免接管产生的 0 进入归一化。"""
+        self.motion_normalizer.update(self.select_features(policy).detach().reshape(-1, self.motion_dim))
+        self.motion_normalizer.update(self.select_features(expert).detach().reshape(-1, self.motion_dim))
 
     def style_reward(
-        self,
-        motion: torch.Tensor,
-        route_ids: torch.Tensor,
-        dt: float,
-        window_masks: torch.Tensor | None = None,
+        self, motion: torch.Tensor, window_masks: torch.Tensor, dt: float
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Evaluate each full motion window using its selected discriminator."""
-        if self.feature_mask:
-            prepared = self.prepare_masked(motion, window_masks)
-            return self.discriminators["masked"].predict_style_reward(prepared, dt, skip_normalization=True)
-        rewards = motion.new_empty((motion.shape[0],))
-        scores = motion.new_empty((motion.shape[0],))
-        for route, name in enumerate(self.names):
-            indices = (route_ids == route).nonzero(as_tuple=False).flatten()
-            if indices.numel() == 0:
-                continue
-            discriminator = self.discriminators[name]
-            reward, score = discriminator.predict_style_reward(self.select_features(motion[indices], route), dt)
-            rewards[indices] = reward
-            scores[indices] = score
-        return rewards, scores
+        """用掩码后的运动窗口计算风格奖励。"""
+        prepared = self.prepare_masked(motion, window_masks)
+        return self.discriminator.predict_style_reward(prepared, dt, skip_normalization=True)
 
-    def _classification_loss(
-        self, discriminator: AMPDiscriminator, policy: torch.Tensor, expert: torch.Tensor, grad_penalty_scale: float
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Score one already-normalized batch and return classification, penalty and scores."""
+    def discriminator_loss(
+        self,
+        policy_motion: torch.Tensor,
+        expert_motion: torch.Tensor,
+        window_masks: torch.Tensor,
+        grad_penalty_scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """计算掩码判别器损失。
+
+        返回的 metrics 依次是样本数、分类损失之和、梯度惩罚之和、策略分数之和、专家分数之和。
+        专家窗口使用与策略窗口相同的接管标记。
+        """
+        discriminator = self.discriminator
+        policy = self.prepare_masked(policy_motion, window_masks).flatten(1)
+        expert = self.prepare_masked(expert_motion, window_masks).flatten(1)
         policy_score = discriminator(policy)
         expert_score = discriminator(expert)
         if discriminator.loss_type == LossType.GAN:
@@ -235,56 +183,12 @@ class AMPDiscriminatorBank(nn.Module):
         else:
             classification = policy_score.mean() - expert_score.mean()
         penalty = discriminator.compute_grad_penalty(expert, grad_penalty_scale)
-        return classification, penalty, policy_score, expert_score
-
-    def discriminator_loss(
-        self,
-        policy_motion: torch.Tensor,
-        expert_motion: torch.Tensor,
-        route_ids: torch.Tensor,
-        grad_penalty_scale: float,
-        window_masks: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Sum route losses and report per-route sample-weighted sums for logging.
-
-        ``metrics[name]`` stacks (samples, loss sum, penalty sum, policy score sum, expert score sum).
-        The masked route applies the policy window mask to both the policy and expert windows.
-        """
-        total = policy_motion.new_zeros(())
-        metrics = {name: policy_motion.new_zeros(5) for name in self.names}
-        batches = []
-        if self.feature_mask:
-            discriminator = self.discriminators["masked"]
-            batches.append((
-                "masked",
-                float(policy_motion.shape[0]),
-                self.prepare_masked(policy_motion, window_masks).flatten(1),
-                self.prepare_masked(expert_motion, window_masks).flatten(1),
-                discriminator,
-            ))
-        else:
-            for route, name in enumerate(self.names):
-                indices = (route_ids == route).nonzero(as_tuple=False).flatten()
-                if indices.numel() == 0:
-                    continue
-                discriminator = self.discriminators[name]
-                batches.append((
-                    name,
-                    float(indices.numel()),
-                    discriminator.normalize_disc_obs(self.select_features(policy_motion[indices], route)).flatten(1),
-                    discriminator.normalize_disc_obs(self.select_features(expert_motion[indices], route)).flatten(1),
-                    discriminator,
-                ))
-        for name, count, policy, expert, discriminator in batches:
-            classification, penalty, policy_score, expert_score = self._classification_loss(
-                discriminator, policy, expert, grad_penalty_scale
-            )
-            total = total + classification + penalty
-            metrics[name] = torch.stack((
-                classification.new_tensor(count),
-                classification.detach() * count,
-                penalty.detach() * count,
-                policy_score.detach().sum(),
-                expert_score.detach().sum(),
-            ))
-        return total, metrics
+        count = float(policy_motion.shape[0])
+        metrics = torch.stack((
+            classification.new_tensor(count),
+            classification.detach() * count,
+            penalty.detach() * count,
+            policy_score.detach().sum(),
+            expert_score.detach().sum(),
+        ))
+        return classification + penalty, metrics
