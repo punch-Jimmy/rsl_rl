@@ -25,7 +25,7 @@ from rsl_rl.utils import reduce_gradients_in_buckets
 
 
 class PPOAMPPD(PPO):
-    """Pi Plus AMP：PPO 跳过被接管手臂，判别器使用单网络掩码输入。"""
+    """AMP variant: PPO skips taken-over action columns and the discriminator uses masked inputs."""
 
     def __init__(
         self,
