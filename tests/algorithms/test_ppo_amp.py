@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-# ruff: file-ignore[missing-trailing-period, missing-terminal-punctuation, ambiguous-unicode-character-docstring]
+# ruff: file-ignore[docstring-summary-without-period, docstring-summary-without-terminal-punctuation, ambiguous-unicode-character-docstring]
 """验证 AMP 在当前 PPO 接口下的更新、终止观测和检查点恢复。"""
 
 import copy
@@ -206,7 +206,6 @@ def test_amp_gradient_penalty_uses_normalized_expert(monkeypatch: pytest.MonkeyP
     alg.auxiliary_loss().backward()
 
 
-
 LEFT_ARM_FEATURES = (6, 7, 8, 9, 26, 27, 28, 29, 40, 41, 42)
 RIGHT_ARM_FEATURES = (16, 17, 18, 19, 36, 37, 38, 39, 43, 44, 45)
 
@@ -227,19 +226,31 @@ def build_pd(num_actions: int = 20, mask_indices: dict | None = None) -> tuple:
     """构建小规模单网络掩码 CPU 算法实例。"""
     from rsl_rl.algorithms import PPOAMP_PD
 
+    indices = mask_indices if mask_indices is not None else dict(left=(1, 5, 9, 13), right=(3, 7, 11, 15))
+    feature_bank = {
+        "left": LEFT_ARM_FEATURES,
+        "right": RIGHT_ARM_FEATURES,
+        "ears": (0, 1, 2),
+        "tail": (3, 4),
+    }
+    routes = masked_routes()
+    routes["masked"]["mask_features"] = {name: feature_bank[name] for name in indices}
+    num_groups = len(indices)
     obs = TensorDict(
         {
             "policy": torch.randn(4, 8),
             "disc": torch.randn(4, 10, 54),
             "demo": torch.randn(4, 10, 54),
-            "arm_pd_mask": torch.zeros(4, 10, 2),
+            "arm_pd_mask": torch.zeros(4, 10, num_groups),
         },
         [4],
     )
-    obs["arm_pd_mask"][1, -1, 0] = 1
-    obs["arm_pd_mask"][2, 0, 1] = 1
-    obs["arm_pd_mask"][3, 1, 0] = 1
-    obs["arm_pd_mask"][3, -1, 1] = 1
+    if num_groups:
+        obs["arm_pd_mask"][1, -1, 0] = 1
+    if num_groups > 1:
+        obs["arm_pd_mask"][2, 0, 1] = 1
+        obs["arm_pd_mask"][3, 1, 0] = 1
+        obs["arm_pd_mask"][3, -1, 1] = 1
     groups = {
         "actor": ["policy"],
         "critic": ["policy"],
@@ -251,13 +262,11 @@ def build_pd(num_actions: int = 20, mask_indices: dict | None = None) -> tuple:
         _make_critic(obs, groups),
         RolloutStorage("rl", 4, 2, obs, [num_actions]),
         amp_cfg=dict(
-            action_mask_indices=mask_indices
-            if mask_indices is not None
-            else dict(left=(1, 5, 9, 13), right=(3, 7, 11, 15)),
+            action_mask_indices=indices,
             disc_obs_buffer_size=4,
             loss_type="LSGAN",
             disc_obs_dim=54,
-            discriminator_routes=masked_routes(),
+            discriminator_routes=routes,
             disc_obs_steps=10,
             obs_groups=groups,
             grad_penalty_scale=10.0,
@@ -488,5 +497,37 @@ def test_pd_configurable_action_columns() -> None:
         alg.compute_returns(obs)
     assert all(torch.isfinite(torch.tensor(v)) for v in alg.update().values())
     for groups in (dict(left=(0,), right=(0,)), dict(left=(7,), right=(1,)), {}):
-        with pytest.raises(ValueError, match="mask"):
+        with pytest.raises(ValueError, match="mask|Takeover|group"):
             build_pd(7, groups)
+
+
+def test_pd_dynamic_takeover_groups() -> None:
+    """Accept more than two named takeover groups and mask each group independently."""
+    from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
+
+    routes = masked_routes()
+    extra = (0, 1, 2)
+    routes["masked"]["mask_features"] = {
+        "left": LEFT_ARM_FEATURES,
+        "right": RIGHT_ARM_FEATURES,
+        "ears": extra,
+    }
+    bank = AMPDiscriminatorBank(
+        disc_obs_steps=10,
+        full_obs_dim=54,
+        routes=routes,
+        loss_type=LossType.LSGAN,
+        style_reward_scale=1.0,
+        task_style_lerp=0.5,
+        device="cpu",
+        obs_groups={},
+    )
+    motion = torch.arange(2 * 10 * 54, dtype=torch.float32).reshape(2, 10, 54) + 3
+    masks = torch.tensor([[0, 0, 1], [1, 0, 0]], dtype=torch.bool)
+    prepared = bank.prepare_masked(motion, masks)
+    assert prepared.shape == (2, 10, 57)
+    assert torch.count_nonzero(prepared[0, :, extra]) == 0
+    assert torch.count_nonzero(prepared[1, :, LEFT_ARM_FEATURES]) == 0
+    alg, _ = build_pd(7, dict(left=(0, 4), right=(2,), ears=(1, 3)))
+    keep = alg._action_keep(torch.tensor([[0, 0, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1]]))
+    torch.testing.assert_close(keep.sum(-1), torch.tensor([7.0, 5.0, 3.0, 2.0]))

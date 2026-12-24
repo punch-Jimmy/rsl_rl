@@ -19,7 +19,7 @@ from rsl_rl.env import VecEnv
 from rsl_rl.models import MLPModel
 from rsl_rl.modules import GaussianDistribution
 from rsl_rl.modules.amp import resolve_amp_config
-from rsl_rl.modules.amp_pd import AMPDiscriminatorBank
+from rsl_rl.modules.amp_pd import AMPDiscriminatorBank, takeover_group_names
 from rsl_rl.storage import CircularBuffer, LabeledCircularBuffer, RolloutStorage
 from rsl_rl.utils import reduce_gradients_in_buckets
 
@@ -50,19 +50,25 @@ class PPOAMPPD(PPO):
         self.amp_cfg = copy.deepcopy(amp_cfg)
         self.num_actions = storage.actions_shape[0]
         groups = amp_cfg.get("action_mask_indices")
-        if not isinstance(groups, dict) or set(groups) != {"left", "right"}:
-            raise ValueError("Configure action_mask_indices with left and right action columns.")
-        columns = tuple(groups["left"]) + tuple(groups["right"])
+        self.group_names = takeover_group_names(groups)
+        self.num_groups = len(self.group_names)
+        mask_features = amp_cfg.get("discriminator_routes", {}).get("masked", {}).get("mask_features")
+        if takeover_group_names(mask_features) != self.group_names:
+            raise ValueError("action_mask_indices and mask_features must use the same takeover groups in the same order.")
+        columns = tuple(column for name in self.group_names for column in groups[name])
         if (
             not columns
             or len(set(columns)) != len(columns)
             or any(type(i) is not int or not 0 <= i < self.num_actions for i in columns)
         ):
             raise ValueError("Action mask columns must be unique, disjoint and inside the action vector.")
-        if not groups["left"] or not groups["right"]:
-            raise ValueError("Both action mask groups must contain at least one joint.")
+        if any(not groups[name] for name in self.group_names):
+            raise ValueError("Each action mask group must contain at least one joint.")
+        mask = storage.observations["arm_pd_mask"]
+        if mask.shape[-1] != self.num_groups:
+            raise ValueError("arm_pd_mask width must match the configured takeover groups.")
         self.action_mask_indices = tuple(
-            torch.tensor(groups[name], dtype=torch.long, device=self.device) for name in ("left", "right")
+            torch.tensor(groups[name], dtype=torch.long, device=self.device) for name in self.group_names
         )
         from rsl_rl.modules.amp import LossType
 
@@ -109,8 +115,8 @@ class PPOAMPPD(PPO):
         if "arm_pd_mask" not in obs:
             raise KeyError("PPOAMP_PD requires arm_pd_mask in observations.")
         history = obs["arm_pd_mask"].bool()
-        if history.ndim != 3 or history.shape[1:] != (self.amp_cfg["disc_obs_steps"], 2):
-            raise ValueError("arm_pd_mask must match the configured history length and two arms.")
+        if history.ndim != 3 or history.shape[1:] != (self.amp_cfg["disc_obs_steps"], self.num_groups):
+            raise ValueError("arm_pd_mask must match the configured history length and takeover groups.")
         if dones.bool().any() and extras is not None and extras.get("final_obs") is not None:
             final_obs = extras["final_obs"]
             if "arm_pd_mask" not in final_obs:
@@ -158,12 +164,11 @@ class PPOAMPPD(PPO):
         super().process_env_step(obs, self.rewards_lerp, dones, extras)
 
     def _action_keep(self, step_mask: torch.Tensor) -> torch.Tensor:
-        if step_mask.ndim != 2 or step_mask.shape[-1] != 2:
-            raise ValueError("Per-step arm takeover mask must have shape (batch, 2).")
+        if step_mask.ndim != 2 or step_mask.shape[-1] != self.num_groups:
+            raise ValueError(f"Per-step takeover mask must have shape (batch, {self.num_groups}).")
         keep = torch.ones((step_mask.shape[0], self.num_actions), dtype=torch.float32, device=step_mask.device)
-        left, right = (indices.to(step_mask.device) for indices in self.action_mask_indices)
-        keep[:, left] *= (~step_mask[:, 0].bool()).unsqueeze(-1)
-        keep[:, right] *= (~step_mask[:, 1].bool()).unsqueeze(-1)
+        for index, columns in enumerate(self.action_mask_indices):
+            keep[:, columns.to(step_mask.device)] *= (~step_mask[:, index].bool()).unsqueeze(-1)
         return keep
 
     def policy_terms(

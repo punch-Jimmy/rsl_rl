@@ -12,11 +12,23 @@ from rsl_rl.modules.amp import AMPDiscriminator, LossType
 from rsl_rl.modules.normalization import EmpiricalNormalization
 
 
+def takeover_group_names(groups: dict) -> tuple[str, ...]:
+    """Return ordered takeover group names from a non-empty mapping."""
+    if not isinstance(groups, dict) or not groups:
+        raise ValueError("Takeover groups must be a non-empty mapping.")
+    names = tuple(groups)
+    if any(not isinstance(name, str) or not name for name in names):
+        raise ValueError("Takeover group names must be non-empty strings.")
+    if len(set(names)) != len(names):
+        raise ValueError("Takeover group names must be unique.")
+    return names
+
+
 class AMPDiscriminatorBank(nn.Module):
     """单网络掩码判别器。
 
-    运动特征先归一化，再把窗口内被接管的手臂列置 0，最后附加两个不归一化的左右接管标记。
-    策略样本和专家样本使用同一个窗口接管标记。
+    运动特征先归一化，再把窗口内被接管部位的列置 0，最后附加不归一化的接管标记。
+    接管部位由 mask_features 的键和顺序决定。策略样本和专家样本使用同一个窗口接管标记。
     """
 
     def __init__(
@@ -47,10 +59,10 @@ class AMPDiscriminatorBank(nn.Module):
         self.obs_groups = obs_groups
         self._configure_feature_mask(cfg, columns, device)
         self.register_buffer("columns_masked", torch.tensor(columns, device=device), persistent=False)
-        # 保留 discriminators.masked 这个检查点键名，已训练的掩码模型可以直接加载。
+        # 保留 discriminators.masked 这个检查点键名。接管组数量变化后，旧检查点的输入宽度不再匹配。
         self.discriminators = nn.ModuleDict({
             "masked": AMPDiscriminator(
-                disc_obs_dim=len(columns) + 2,
+                disc_obs_dim=len(columns) + self.num_groups,
                 disc_obs_steps=disc_obs_steps,
                 obs_groups={},
                 loss_type=loss_type,
@@ -68,27 +80,29 @@ class AMPDiscriminatorBank(nn.Module):
         return self.discriminators["masked"]
 
     def _configure_feature_mask(self, cfg: dict, columns: tuple[int, ...], device: str) -> None:
-        """把左右手臂映射到归一化运动向量中的列。"""
+        """把各接管部位映射到归一化运动向量中的列。"""
         groups = cfg.get("mask_features")
-        if not isinstance(groups, dict) or set(groups) != {"left", "right"}:
-            raise ValueError("The masked discriminator requires mask_features for left and right.")
+        self.group_names = takeover_group_names(groups)
+        self.num_groups = len(self.group_names)
         index_of = {column: position for position, column in enumerate(columns)}
         positions = []
-        for arm in ("left", "right"):
-            selected = tuple(groups[arm])
+        occupied: set[int] = set()
+        for name in self.group_names:
+            selected = tuple(groups[name])
             if (
                 not selected
                 or len(set(selected)) != len(selected)
                 or any(column not in index_of for column in selected)
             ):
-                raise ValueError(f"Invalid mask_features for {arm}.")
-            positions.append(torch.tensor([index_of[column] for column in selected], device=device))
-        if set(positions[0].tolist()) & set(positions[1].tolist()):
-            raise ValueError("Left and right mask columns must be disjoint.")
+                raise ValueError(f"Invalid mask_features for {name}.")
+            mapped = [index_of[column] for column in selected]
+            if occupied & set(mapped):
+                raise ValueError("Takeover mask columns must be disjoint.")
+            occupied.update(mapped)
+            positions.append(torch.tensor(mapped, device=device))
         self.motion_dim = len(columns)
         self.motion_normalizer = EmpiricalNormalization(shape=self.motion_dim, until=100000000.0).to(device)
-        self.register_buffer("mask_left", positions[0], persistent=False)
-        self.register_buffer("mask_right", positions[1], persistent=False)
+        self.mask_positions = tuple(positions)
 
     def _get_grouped_obs(self, obs: dict, key: str) -> torch.Tensor:
         values = []
@@ -109,11 +123,10 @@ class AMPDiscriminatorBank(nn.Module):
         """读取专家运动窗口。"""
         return self._get_grouped_obs(obs, "discriminator_demonstration")
 
-    @staticmethod
-    def window_masks(pd_history: torch.Tensor) -> torch.Tensor:
-        """窗口内任意一帧被接管，就把对应手臂记为接管。"""
-        if pd_history.ndim != 3 or pd_history.shape[-1] != 2:
-            raise ValueError("Arm takeover history must have shape (batch, steps, 2).")
+    def window_masks(self, pd_history: torch.Tensor) -> torch.Tensor:
+        """窗口内任意一帧被接管，就把对应部位记为接管。"""
+        if pd_history.ndim != 3 or pd_history.shape[-1] != self.num_groups:
+            raise ValueError(f"Takeover history must have shape (batch, steps, {self.num_groups}).")
         return pd_history.bool().any(dim=1)
 
     def select_features(self, motion: torch.Tensor) -> torch.Tensor:
@@ -123,21 +136,21 @@ class AMPDiscriminatorBank(nn.Module):
         return motion.index_select(-1, self.columns_masked)
 
     def prepare_masked(self, motion: torch.Tensor, window_masks: torch.Tensor) -> torch.Tensor:
-        """归一化运动特征，屏蔽被接管手臂，再附加左右接管标记。
+        """归一化运动特征，屏蔽被接管部位，再附加接管标记。
 
-        屏蔽值是归一化之后的 0。两个标记保持原始 0/1，并在每一帧历史上重复。
+        屏蔽值是归一化之后的 0。标记保持原始 0/1，并在每一帧历史上重复。
         """
-        if window_masks is None or window_masks.shape != (motion.shape[0], 2):
-            raise ValueError("Window masks must have shape (batch, 2).")
+        if window_masks is None or window_masks.shape != (motion.shape[0], self.num_groups):
+            raise ValueError(f"Window masks must have shape (batch, {self.num_groups}).")
         features = self.select_features(motion)
         normed = torch.clamp(self.motion_normalizer(features.reshape(-1, self.motion_dim)), -10.0, 10.0)
         normed = normed.view_as(features)
         scale = torch.ones(motion.shape[0], self.motion_dim, device=motion.device, dtype=motion.dtype)
-        for arm, positions in enumerate((self.mask_left, self.mask_right)):
-            active = window_masks[:, arm].bool().unsqueeze(1)
-            arm_scale = torch.ones(self.motion_dim, device=motion.device, dtype=motion.dtype)
-            arm_scale[positions] = 0
-            scale = torch.where(active, scale * arm_scale.unsqueeze(0), scale)
+        for index, positions in enumerate(self.mask_positions):
+            active = window_masks[:, index].bool().unsqueeze(1)
+            group_scale = torch.ones(self.motion_dim, device=motion.device, dtype=motion.dtype)
+            group_scale[positions] = 0
+            scale = torch.where(active, scale * group_scale.unsqueeze(0), scale)
         flags = window_masks.to(dtype=motion.dtype).unsqueeze(1).expand(-1, self.disc_obs_steps, -1)
         return torch.cat((normed * scale.unsqueeze(1), flags), dim=-1)
 
